@@ -1,25 +1,106 @@
-"""Pruebas que debe completar el estudiante.
+"""Casos adicionales para las reglas financieras, de acceso e idempotencia."""
 
-Reemplaza los tres ejemplos omitidos por pruebas reales. No basta con copiar las
-pruebas visibles: cada caso debe comprobar una condición adicional.
-"""
+from __future__ import annotations
 
-import pytest
+from fastapi.testclient import TestClient
 
+from app.store import store
 
-@pytest.mark.skip(reason="TODO EXAMEN 5: agrega una prueba financiera")
-def test_student_financial_invariant() -> None:
-    # Ejemplos posibles: período de un día, cuenta sin movimientos o saldo rojo.
-    raise NotImplementedError
+from .conftest import graphql
 
 
-@pytest.mark.skip(reason="TODO EXAMEN 5: agrega una prueba de seguridad")
-def test_student_security_case() -> None:
-    # Ejemplos posibles: token inválido, permiso faltante o mutación entre empresas.
-    raise NotImplementedError
+def test_first_day_transaction_belongs_to_the_day_not_opening_balance(
+    client: TestClient,
+) -> None:
+    query = """
+    query($account: ID!, $start: Date!, $end: Date!) {
+      accountFinancialSeries(accountId: $account, fromDate: $start, toDate: $end) {
+        openingBalance
+        closingBalance
+        points { date totalIncome totalExpense net balance }
+      }
+    }
+    """
+    payload = graphql(
+        client,
+        "admin-empresa-a",
+        query,
+        {"account": "account-a-bank", "start": "2026-10-31", "end": "2026-10-31"},
+    )
+
+    assert "errors" not in payload
+    series = payload["data"]["accountFinancialSeries"]
+    assert series["openingBalance"] == "1000.00"
+    assert series["closingBalance"] == "1200.00"
+    assert series["points"] == [
+        {
+            "date": "2026-10-31",
+            "totalIncome": "200.00",
+            "totalExpense": "0.00",
+            "net": "200.00",
+            "balance": "1200.00",
+        }
+    ]
 
 
-@pytest.mark.skip(reason="TODO EXAMEN 5: agrega una prueba de idempotencia")
-def test_student_idempotency_case() -> None:
-    # Ejemplos posibles: otra llave crea otra fila o una llave resiste un reintento.
-    raise NotImplementedError
+def test_foreign_company_cannot_create_a_transaction(client: TestClient) -> None:
+    mutation = """
+    mutation($input: CreateTransactionInput!) {
+      createTransaction(input: $input) { id }
+    }
+    """
+    original_count = len(store.transactions)
+    payload = graphql(
+        client,
+        "admin-empresa-a",
+        mutation,
+        {
+            "input": {
+                "accountId": "account-b-private",
+                "transactionDate": "2026-11-07",
+                "transactionType": "EXPENSE",
+                "amount": "15.00",
+                "idempotencyKey": "foreign-attempt",
+            }
+        },
+    )
+
+    assert payload["data"] is None
+    assert payload["errors"][0]["message"] == "Cuenta no disponible"
+    assert len(store.transactions) == original_count
+
+
+def test_normalized_retry_reuses_id_but_a_new_key_creates_another_movement(
+    client: TestClient,
+) -> None:
+    mutation = """
+    mutation($input: CreateTransactionInput!) {
+      createTransaction(input: $input) { id }
+    }
+    """
+    original_count = len(store.transactions)
+    input_data = {
+        "accountId": "account-a-bank",
+        "transactionDate": "2026-11-06",
+        "transactionType": "income",
+        "amount": "25.0",
+        "idempotencyKey": "normalized-retry",
+    }
+    first = graphql(client, "admin-empresa-a", mutation, {"input": input_data})
+    retry = graphql(
+        client,
+        "admin-empresa-a",
+        mutation,
+        {"input": {**input_data, "transactionType": "INCOME", "amount": "25.00"}},
+    )
+    separate = graphql(
+        client,
+        "admin-empresa-a",
+        mutation,
+        {"input": {**input_data, "idempotencyKey": "another-movement"}},
+    )
+
+    assert all("errors" not in result for result in (first, retry, separate))
+    assert first["data"]["createTransaction"]["id"] == retry["data"]["createTransaction"]["id"]
+    assert separate["data"]["createTransaction"]["id"] != first["data"]["createTransaction"]["id"]
+    assert len(store.transactions) == original_count + 2
